@@ -1,45 +1,18 @@
 from dataclasses import dataclass, field
 from typing import Dict, List
 
+# Altium legacy physical layer IDs, used by PCB 6 binary records.
 LAYER_MAP = {
-    1:  1,    # TopLayer
-    2:  32,   # BottomLayer
-    3:  33,   # TopSilkLayer -> TopOverlay
-    4:  34,   # BottomSilkLayer -> BottomOverlay
-    5:  35,   # TopPasteMaskLayer -> TopPaste
-    6:  36,   # BottomPasteMaskLayer -> BottomPaste
-    7:  37,   # TopSolderMaskLayer -> TopSolder
-    8:  38,   # BottomSolderMaskLayer -> BottomSolder
-    9:  45,   # Ratlines -> Signal (not used)
-    10: 20,   # BoardOutLine -> Mechanical15
-    11: 74,   # Multi-Layer
-    12: 8,    # Document -> Comment
-    13: 13,   # TopAssembly -> Mechanical4
-    14: 14,   # BottomAssembly -> Mechanical5
-    15: 1,    # Mechanical -> Mechanical1
-    19: 55,   # 3DModel -> 3D Model
-    # Inner layers (21-52) -> Internal Signal (1-16)
-    21: 41,   # Inner1
-    22: 42,   # Inner2
-    23: 43,   # Inner3
-    24: 44,   # Inner4
-    25: 45,   # Inner5
-    26: 46,   # Inner6
-    27: 47,   # Inner7
-    28: 48,   # Inner8
-    29: 49,   # Inner9
-    30: 50,   # Inner10
-    31: 51,   # Inner11
-    32: 52,   # Inner12
-    33: 53,   # Inner13
-    34: 54,   # Inner14
-    35: 55,   # Inner15
-    36: 56,   # Inner16
-    99: 57,   # ComponentShapeLayer -> Mechanical1
-    100: 57,  # LeadShapeLayer -> Mechanical1
-    101: 57,  # ComponentPolarityLayer -> Mechanical1
-    # Hole -> MultiLayer
+    1: 1, 2: 32, 3: 33, 4: 34, 5: 35, 6: 36, 7: 37, 8: 38,
+    10: 71,  # Board outline -> Mechanical15
+    11: 74,  # Multi-layer
+    12: 58,  # Document -> Mechanical2
+    13: 59, 14: 60,  # Assembly -> Mechanical3/4
+    15: 57,  # Mechanical1
+    99: 57, 100: 57, 101: 57,
+    **{layer: layer - 19 for layer in range(21, 51)},
 }
+
 
 PAD_SHAPE_ROUND = 1
 PAD_SHAPE_RECT = 2

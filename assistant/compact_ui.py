@@ -13,7 +13,7 @@ SOFT = '#E1F0EC'
 TABLE = '#E8F3EF'
 BLUE = '#5FA8C7'
 WARM = '#F0C36A'
-VERSION = '0.4.0'
+VERSION = '0.4.6'
 
 
 def build_ui(app):
@@ -80,6 +80,8 @@ def build_ui(app):
     menu.add_command(label='使用说明', command=lambda: os.startfile(str(app.root_dir / 'README.md')))
     more = ttk.Menubutton(header, text='更多', menu=menu)
     more.pack(side='right')
+    app.topmost_button = ttk.Checkbutton(header, text='窗口置顶', variable=app.topmost, command=app.toggle_topmost)
+    app.topmost_button.pack(side='right', padx=(0, 14))
 
     body = ttk.Frame(app, padding=(16, 0, 16, 0))
     body.pack(fill='both', expand=True)

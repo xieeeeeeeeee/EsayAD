@@ -82,17 +82,29 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(ConversionError):
             self.exporter.export('C25804', self.raw)
 
+    def test_invalid_fill_and_poly_layers_are_rejected(self):
+        for kind in ('FILL', 'POLY'):
+            with self.subTest(kind=kind):
+                shapes = self.raw['packageDetail']['dataStr']['shape']
+                shapes.append(f'{kind}~0~0~0~999~0.15~[]~[]')
+                try:
+                    with self.assertRaisesRegex(ConversionError, '图层无效'):
+                        self.exporter.export('C25804', self.raw)
+                finally:
+                    shapes.pop()
+
     def test_missing_pin_pad_mapping_is_blocked(self):
         shapes = self.raw['packageDetail']['dataStr']['shape']
         self.raw['packageDetail']['dataStr']['shape'] = [s for s in shapes if not (s.startswith('PAD~') and s.split('~')[8] == '2')]
         with self.assertRaises(ConversionError):
             self.exporter.export('C25804', self.raw)
 
-    def test_complex_slotted_pad_is_blocked(self):
+    def test_malformed_polygon_pad_is_blocked(self):
         shapes = self.raw['packageDetail']['dataStr']['shape']
         index = next(i for i, s in enumerate(shapes) if s.startswith('PAD~'))
         fields = shapes[index].split('~')
         fields[1] = 'POLYGON'
+        fields[10] = '1 1 2 2 3 3'
         shapes[index] = '~'.join(fields)
         with self.assertRaises(ConversionError):
             self.exporter.export('C25804', self.raw)
@@ -113,7 +125,7 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(result.schlib.is_file())
         self.assertTrue(result.pcblib.is_file())
 
-    def test_numeric_zero_hole_lengths_export_but_real_slots_are_rejected(self):
+    def test_zero_hole_lengths_export_but_incomplete_slot_data_is_rejected(self):
         original = copy.deepcopy(self.raw)
         for length in ('0', '0.0000', '0.0', '', '0e0'):
             with self.subTest(length=length):

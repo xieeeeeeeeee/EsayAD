@@ -1,5 +1,6 @@
 """Chinese desktop UI; all network and conversion work stays off the Tk thread."""
 from pathlib import Path
+import json
 import math
 import os
 import queue
@@ -9,11 +10,11 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import webbrowser
 
-from .catalog import Catalog
+from .catalog import Catalog, save_json
 from .exporter import Exporter
 from .bridge import Bridge, read_receipt
 from .workflow import Selection
-from .compact_ui import INK, ACCENT, BLUE, WARM
+from .compact_ui import BG, INK, ACCENT, BLUE, WARM
 from .installations import load_altium, save_altium, file_version
 
 
@@ -22,6 +23,14 @@ class App(tk.Tk):
         super().__init__()
         self.root_dir = root
         self.data = root / 'data'
+        self.ui_settings = self.data / 'ui-settings.json'
+        try:
+            settings = json.loads(self.ui_settings.read_text(encoding='utf-8'))
+            pinned = isinstance(settings, dict) and settings.get('topmost') is True
+        except (OSError, ValueError):
+            pinned = False
+        self.topmost = tk.BooleanVar(value=pinned)
+        self.attributes('-topmost', pinned)
         self.catalog = Catalog(self.data / 'cache')
         self.exporter = Exporter(self.data / 'libraries')
         self.bridge = Bridge(self.data, load_altium(self.data / 'settings.json'))
@@ -35,6 +44,14 @@ class App(tk.Tk):
         self.export_busy = False
         from .compact_ui import build_ui
         build_ui(self)
+
+    def toggle_topmost(self):
+        pinned = self.topmost.get()
+        self.attributes('-topmost', pinned)
+        try:
+            save_json(self.ui_settings, {'topmost': pinned})
+        except OSError as exc:
+            self.note(f'窗口置顶已切换，但无法保存设置：{exc}')
 
     def note(self, text):
         self.status.set(text)
@@ -236,6 +253,20 @@ class App(tk.Tk):
                 x, y = dx*pad.size_x/2, dy*pad.size_y/2
                 points += [(pad.x+x*math.cos(angle)-y*math.sin(angle))/scale, -(pad.y+x*math.sin(angle)+y*math.cos(angle))/scale]
             shapes.append(('create_polygon', points, {'fill': WARM, 'outline': ACCENT}))
+            if pad.hole_size > 0:
+                # Render the drill independently of the copper pad rotation.
+                length = getattr(pad, 'hole_length', pad.hole_size)
+                angle = math.radians(pad.rotation + getattr(pad, 'hole_rotation', 0))
+                radius = pad.hole_size / 2
+                half = (length - pad.hole_size) / 2
+                points = []
+                for center, start in ((half, -90), (-half, 90)):
+                    for step in range(17):
+                        a = math.radians(start + step * 180 / 16)
+                        x, y = center + radius*math.cos(a), radius*math.sin(a)
+                        points += [(pad.x+x*math.cos(angle)-y*math.sin(angle))/scale,
+                                   -(pad.y+x*math.sin(angle)+y*math.cos(angle))/scale]
+                shapes.append(('create_polygon', points, {'fill': BG, 'outline': ACCENT}))
             shapes.append(('create_text', [pad.x/scale, -pad.y/scale], {'text': pad.name, 'fill': INK, 'font': ('Segoe UI', 8)}))
         return shapes
 

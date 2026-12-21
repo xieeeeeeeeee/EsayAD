@@ -1,5 +1,5 @@
 """Catalog search and success-only model cache; no account credentials needed."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -9,6 +9,12 @@ import urllib.request
 
 class ServiceError(RuntimeError):
     pass
+
+
+class ModelUnavailable(ServiceError):
+    def __init__(self, message, part=None):
+        super().__init__(message)
+        self.part = part
 
 
 def normalize_id(value: str) -> str:
@@ -82,6 +88,41 @@ def parse_search(payload: dict, page: int) -> SearchPage:
     return SearchPage(parts, int(info.get('total') or 0), page)
 
 
+def _standard_component(payload):
+    if payload.get('success') is False and payload.get('code') == 404:
+        return None
+    result = payload.get('result')
+    if payload.get('success') is not True or not isinstance(result, dict) or not result.get('title'):
+        message = payload.get('message') or payload.get('msg') or '缺少元件数据'
+        raise ServiceError(f'标准版模型服务返回异常：{message}')
+    return result
+
+
+def _product_part(payload, lcsc):
+    result = payload.get('result')
+    if (payload.get('success') is not True or not isinstance(result, dict)
+            or not isinstance(result.get('productList'), list)):
+        message = payload.get('message') or payload.get('msg') or '缺少商品列表'
+        raise ServiceError(f'商品查询服务返回异常：{message}')
+    for product in result['productList']:
+        if not isinstance(product, dict):
+            continue
+        number = product.get('code') or product.get('number')
+        if str(number).strip().upper() != lcsc:
+            continue
+        has_model = None
+        if 'hasDevice' in product and 'device_info' in product:
+            has_model = bool(product['hasDevice'] or product['device_info'])
+        elif product.get('hasDevice') or product.get('device_info'):
+            has_model = True
+        return Part(lcsc, product.get('model') or product.get('mpn') or '',
+                    product.get('brandName') or product.get('manufacturer') or '',
+                    product.get('standard') or product.get('package') or '',
+                    product.get('name') or product.get('description') or '',
+                    f'https://www.lcsc.com/search?q={lcsc}', has_model)
+    return None
+
+
 class Catalog:
     def __init__(self, cache: Path, transport=request_json):
         self.cache = Path(cache)
@@ -94,17 +135,64 @@ class Catalog:
             try:
                 cached = json.loads(path.read_text(encoding='utf-8'))
                 if isinstance(cached, dict) and cached.get('title') and cached.get('dataStr'):
-                    return cached
+                    package = cached.get('packageDetail')
+                    if isinstance(package, dict) and package.get('dataStr'):
+                        return cached
             except (ValueError, OSError):
                 pass
-        payload = self.transport(f'https://easyeda.com/api/products/{lcsc}/components')
-        result = payload.get('result')
-        if payload.get('success') is not True or not isinstance(result, dict) or not result.get('title'):
-            raise ServiceError(f'{lcsc} 未找到可用的 EDA 模型（商品可能仍存在）')
-        if not result.get('dataStr'):
-            raise ServiceError(f'{lcsc} 缺少原理图模型')
-        save_json(path, result)
-        return result
+        errors = []
+        partial = None
+        for host in ('easyeda.com', 'lceda.cn'):
+            try:
+                result = _standard_component(self.transport(f'https://{host}/api/products/{lcsc}/components'))
+            except ServiceError as exc:
+                errors.append(str(exc))
+                continue
+            if result is None:
+                continue
+            if not result.get('dataStr'):
+                errors.append(f'{lcsc} 缺少原理图模型')
+                continue
+            # Only persist complete symbol/footprint responses, so an incomplete
+            # upstream association cannot permanently block a later library update.
+            package = result.get('packageDetail')
+            if isinstance(package, dict) and package.get('dataStr'):
+                save_json(path, result)
+                return result
+            if partial is None:
+                partial = result
+        if partial is not None:
+            return partial
+        if errors:
+            raise ServiceError('标准版模型服务查询未完成：' + '；'.join(dict.fromkeys(errors)))
+        part = self._lookup_product(lcsc)
+        if part is None:
+            raise ModelUnavailable(f'{lcsc} 未查询到对应商品和标准版模型')
+        if part.has_model is True:
+            raise ModelUnavailable(f'{lcsc} 存在专业版模型，当前导入支持标准版格式', part)
+        if part.has_model is False:
+            raise ModelUnavailable(f'{lcsc} 商品存在，官方尚未提供 EDA 模型', part)
+        raise ModelUnavailable(f'{lcsc} 商品存在，尚无标准版 EDA 模型；专业版状态未知', part)
+
+    def _lookup_product(self, lcsc):
+        errors = []
+        found = None
+        for host in ('pro.lceda.cn', 'pro.easyeda.com'):
+            try:
+                part = _product_part(self.transport(f'https://{host}/api/v2/eda/product/search', {'codes': lcsc}), lcsc)
+            except ServiceError as exc:
+                errors.append(str(exc))
+                continue
+            if part is not None:
+                if part.has_model is True:
+                    return part
+                if found is None or part.has_model is None:
+                    found = part
+        if found is not None:
+            return replace(found, has_model=None) if errors else found
+        if errors:
+            raise ServiceError('商品查询未完成：' + '；'.join(dict.fromkeys(errors)))
+        return None
 
     def search(self, query: str, page=1) -> SearchPage:
         query = query.strip()
@@ -112,7 +200,19 @@ class Catalog:
             raise ValueError('请输入 1–120 个字符的型号、关键词或立创料号')
         if re.fullmatch(r'[cC][1-9][0-9]*', query):
             lcsc = normalize_id(query)
-            raw = self.component(lcsc)
+            try:
+                raw = self.component(lcsc)
+            except ModelUnavailable as exc:
+                parts = [exc.part] if exc.part is not None else []
+                return SearchPage(parts if page == 1 else [], len(parts), page, '立创料号精确查询 / 嘉立创商品目录')
+            except ServiceError:
+                # The model service and product catalog are independent: exact
+                # product metadata is still useful while model lookup is down.
+                part = self._lookup_product(lcsc)
+                if part is None:
+                    raise
+                parts = [replace(part, has_model=None)] if page == 1 else []
+                return SearchPage(parts, 1, page, '立创料号精确查询 / 嘉立创商品目录')
             para = (raw.get('dataStr') or {}).get('head', {}).get('c_para', {})
             part = Part(lcsc, raw['title'], para.get('Manufacturer', ''), para.get('package', ''),
                         raw.get('description', ''), (raw.get('lcsc') or {}).get('url', ''),

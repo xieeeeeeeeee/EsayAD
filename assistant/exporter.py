@@ -1,7 +1,7 @@
 """Strict adapter around the pinned MIT converter; create new libraries only."""
 import contextlib
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import io
 import json
 import math
@@ -13,16 +13,18 @@ import uuid
 
 from .catalog import normalize_id, save_json
 from .regions import flatten_region
-from .pad_shapes import native_oval
+from .pad_shapes import native_polygon
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(ROOT / 'vendor' / 'jlc2ad'))
 from jlc2ad_core.footprint_parser import FootprintParser
 from jlc2ad_core.schematic_parser import SchematicParser
-from jlc2ad_core.pcb_writer import PcbLibWriter
 from jlc2ad_core.sch_writer import SchLibWriter
 from jlc2ad_core.writer_common import _safe_storage_name, _write_cstring_param_block
 from jlc2ad_core.types import Region, LAYER_MAP
+from .slots import SlottedPad, SlotPcbLibWriter, slot_geometry
+from .thermal_vias import thermal_via_pads
+from .mounting_holes import mounting_hole_pads
 
 
 class ConversionError(RuntimeError):
@@ -30,6 +32,15 @@ class ConversionError(RuntimeError):
 
 
 class SourceWriter(SchLibWriter):
+    def _write_pin_binary(self, pin):
+        # EasyEDA's pin location is its wire connection point and its stroke
+        # points into the body. Altium stores the body end and points outward.
+        dx, dy = ((1, 0), (0, 1), (-1, 0), (0, -1))[pin.orientation]
+        return super()._write_pin_binary(replace(
+            pin, x=pin.x + dx*pin.length, y=pin.y + dy*pin.length,
+            orientation=(pin.orientation + 2) % 4,
+        ))
+
     def _build_component_data(self, sym, storage_name):
         original = super()._build_component_data(sym, storage_name)
         blocks, offset = [], 0
@@ -87,7 +98,7 @@ def normalize_component(lcsc: str, raw: dict) -> dict:
     for index, shape in enumerate(package['dataStr']['shape']):
         if shape.startswith('PAD~POLYGON~'):
             try:
-                package['dataStr']['shape'][index] = '~'.join(native_oval(shape.split('~')))
+                package['dataStr']['shape'][index] = '~'.join(native_polygon(shape.split('~')))
             except ValueError as exc:
                 raise ConversionError(str(exc)) from exc
     sch = copy.deepcopy(sch)
@@ -124,7 +135,7 @@ def validate_shapes(data: dict) -> list[str]:
     warnings = []
     for scope, shapes, supported in [
         ('符号', data['sch_dataStr']['shape'], {'P', 'R', 'PL', 'PG', 'E', 'A', 'PT'}),
-        ('封装', data['dataStr']['dataStr']['shape'], {'PAD', 'TRACK', 'RECT', 'FILL', 'ARC', 'CIRCLE', 'POLY', 'SOLIDREGION'})]:
+        ('封装', data['dataStr']['dataStr']['shape'], {'PAD', 'VIA', 'HOLE', 'TRACK', 'RECT', 'FILL', 'ARC', 'CIRCLE', 'POLY', 'SOLIDREGION'})]:
         for shape in shapes:
             fields = shape.split('~')
             kind = fields[0]
@@ -135,6 +146,13 @@ def validate_shapes(data: dict) -> list[str]:
                 continue
             if kind not in supported:
                 raise ConversionError(f'暂不支持{scope}图元 {kind}，已阻止不完整导出')
+            layer_field = {'PAD':6, 'TRACK':2, 'ARC':2, 'CIRCLE':5, 'RECT':5, 'SOLIDREGION':1, 'FILL':4, 'POLY':4}.get(kind) if scope == '封装' else None
+            if layer_field is not None:
+                try:
+                    if int(fields[layer_field]) not in LAYER_MAP:
+                        raise ValueError
+                except (ValueError, IndexError) as exc:
+                    raise ConversionError(f'封装 {kind} 图层无效或暂不支持') from exc
             if kind == 'SOLIDREGION':
                 if len(fields) > 4 and fields[1] in {'99', '100', '101'} and fields[4] == 'cutout':
                     warnings.append('外观层的挖空未转换；不影响电气焊盘，需核对外观')
@@ -153,13 +171,9 @@ def validate_shapes(data: dict) -> list[str]:
                 if len(fields) < 16 or fields[1] not in {'RECT', 'ELLIPSE', 'OVAL'}:
                     raise ConversionError('初版暂不支持自定义多边形焊盘')
                 try:
-                    hole_length = float(fields[13].strip() or '0')
+                    slot_geometry(fields)
                 except ValueError as exc:
-                    raise ConversionError('焊盘孔长数据无效，已阻止导出') from exc
-                if not math.isfinite(hole_length) or hole_length < 0:
-                    raise ConversionError('焊盘孔长数据无效，已阻止导出')
-                if hole_length > 0 or fields[14].strip():
-                    raise ConversionError('初版暂不支持槽孔焊盘')
+                    raise ConversionError(str(exc)) from exc
                 if fields[6] not in ('1', '2', '11'):
                     raise ConversionError('暂不支持该焊盘层')
     return warnings
@@ -174,11 +188,29 @@ class Exporter:
         data = normalize_component(lcsc, raw)
         warnings = validate_shapes(data)
         if any(s.startswith('PAD~POLYGON~') for s in raw['packageDetail']['dataStr']['shape']):
-            warnings.append('多边形轮廓已验证并还原为原生椭圆焊盘，轮廓偏差不超过 0.001 mm（另有坐标取整）')
+            warnings.append('多边形轮廓已验证并还原为原生矩形或长圆焊盘，轮廓偏差不超过 0.001 mm（另有坐标取整）')
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             symbol = SchematicParser().parse(data)
             footprint = FootprintParser().parse(data)
+        pad_fields = [s.split('~') for s in data['dataStr']['dataStr']['shape'] if s.startswith('PAD~')]
+        for i, (pad, fields) in enumerate(zip(footprint.pads, pad_fields)):
+            try:
+                expansions = [float(fields[index]) if len(fields) > index and fields[index].strip() else None
+                              for index in (17, 18)]
+                if any(v is not None and (not math.isfinite(v) or abs(v*100000) > 0x7fffffff) for v in expansions):
+                    raise ValueError
+            except ValueError as exc:
+                raise ConversionError('焊盘钢网/阻焊扩展参数无效') from exc
+            slot = slot_geometry(fields)
+            if slot is not None:
+                footprint.pads[i] = SlottedPad(**vars(pad), hole_length=slot[0], hole_rotation=slot[1])
+                if slot[2] > 0.001:
+                    warning = '槽孔源数据中心存在舍入差，转换误差不超过 0.002 mm'
+                    if warning not in warnings:
+                        warnings.append(warning)
+            pad = footprint.pads[i]
+            pad.paste_expansion, pad.solder_expansion = [round(v*100000) if v is not None else None for v in expansions]
         head = data['dataStr']['dataStr'].get('head', {})
         ox, oy = float(head.get('x', 0)), float(head.get('y', 0))
         for shape in data['dataStr']['dataStr']['shape']:
@@ -201,8 +233,25 @@ class Exporter:
             raise ConversionError(f'引脚与焊盘编号不匹配：{source_pins} / {source_pads}')
         if len(source_pins) != len(set(source_pins)):
             raise ConversionError('初版暂不支持重复编号/多单元符号')
+        via_fields = [s.split('~') for s in data['dataStr']['dataStr']['shape'] if s.startswith('VIA~')]
+        if via_fields:
+            try:
+                vias = thermal_via_pads(via_fields, footprint.pads, ox, oy)
+            except ValueError as exc:
+                raise ConversionError(str(exc)) from exc
+            footprint.pads.extend(vias)
+            warnings.append(f'保留 {len(vias)} 个焊盘内过孔，并沿用所在焊盘的编号')
+        hole_fields = [s.split('~') for s in data['dataStr']['dataStr']['shape'] if s.startswith('HOLE~')]
+        if hole_fields:
+            try:
+                holes = mounting_hole_pads(hole_fields, ox, oy)
+            except ValueError as exc:
+                raise ConversionError(str(exc)) from exc
+            footprint.pads.extend(holes)
+            warnings.append(f'保留 {len(holes)} 个非金属化安装孔（NPTH）')
         # Names are unique across parts and fit the Altium OLE 31-character storage limit.
         symbol.name = lcsc
+        symbol.comment = data['manufacturer_part']
         footprint.name = lcsc + '_FP'
         footprint.model_3d = None
         symbol.package = footprint.name
@@ -220,7 +269,7 @@ class Exporter:
         schlib, pcblib = folder / f'{lcsc}.SchLib', folder / f'{lcsc}.PcbLib'
         symbol.footprint_library = str(pcblib.resolve())
         SourceWriter().write(str(schlib), [symbol])
-        PcbLibWriter().write(str(pcblib), [footprint])
+        SlotPcbLibWriter().write(str(pcblib), [footprint])
         import olefile
         for file, name in ((schlib, symbol.name), (pcblib, footprint.name)):
             with olefile.OleFileIO(str(file)) as lib:
